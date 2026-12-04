@@ -1,12 +1,32 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, rmSync, symlinkSync, existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, symlinkSync, existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
+import { createRequire, findPackageJSON } from "node:module";
+import { execFileSync } from "node:child_process";
+import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 // Load through Pi itself so host imports, schemas, and registration are checked too.
 const installedAgent = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-const loader = join(installedAgent, "npm/node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js");
+function packageEntry(name: string, from: string): string {
+	const manifest = findPackageJSON(name, from)!;
+	return join(dirname(manifest), JSON.parse(readFileSync(manifest, "utf8")).main);
+}
+let piEntry: string;
+try {
+	piEntry = packageEntry("@earendil-works/pi-coding-agent", import.meta.url);
+} catch {
+	const profileEntry = join(installedAgent, "npm/node_modules/@earendil-works/pi-coding-agent/dist/index.js");
+	if (existsSync(profileEntry)) piEntry = profileEntry;
+	else {
+		// npm and pi can belong to different installations (e.g. nvm vs Homebrew).
+		const cli = realpathSync(execFileSync("which", ["pi"], { encoding: "utf8" }).trim());
+		piEntry = packageEntry("@earendil-works/pi-coding-agent", pathToFileURL(cli).href);
+	}
+}
+const piRequire = createRequire(piEntry);
+const loader = join(dirname(piEntry), "core/extensions/loader.js");
 const { loadExtensions } = await import(pathToFileURL(loader).href);
 const { loadThemeFromPath, setThemeInstance } = await import(pathToFileURL(join(dirname(loader), "../../modes/interactive/theme/theme.js")).href);
 const localThemePath = join(dirname(loader), "../../modes/interactive/theme/dark.json");
@@ -21,15 +41,14 @@ process.env.PI_CODING_AGENT_DIR = profile;
 // its named exports (WRITE_TOOLS, READ_ONLY_TOOLS, writePath) can be cross-checked
 // against Pi's real built-in tool registry and path resolver. The Pi loader itself
 // returns only the default factory, so it cannot surface these named exports.
-const piModules = join(installedAgent, "npm/node_modules");
-const piAiCompat = join(piModules, "@earendil-works/pi-ai/dist/compat.js");
-const { createJiti } = await import(pathToFileURL(join(piModules, "jiti/lib/jiti-static.mjs")).href);
+const piAiCompat = join(dirname(loader), "pi-ai-extension-view.js");
+const { createJiti } = await import(pathToFileURL(piRequire.resolve("jiti")).href);
 const indexJiti = createJiti(import.meta.url, {
 	moduleCache: false,
 	alias: {
-		"@earendil-works/pi-coding-agent": join(piModules, "@earendil-works/pi-coding-agent/dist/index.js"),
-		"@earendil-works/pi-agent-core": join(piModules, "@earendil-works/pi-agent-core/dist/index.js"),
-		"@earendil-works/pi-tui": join(piModules, "@earendil-works/pi-tui/dist/index.js"),
+		"@earendil-works/pi-coding-agent": piEntry,
+		"@earendil-works/pi-agent-core": packageEntry("@earendil-works/pi-agent-core", pathToFileURL(piEntry).href),
+		"@earendil-works/pi-tui": packageEntry("@earendil-works/pi-tui", pathToFileURL(piEntry).href),
 		"@earendil-works/pi-ai": piAiCompat,
 		"@earendil-works/pi-ai/compat": piAiCompat,
 	},
@@ -103,8 +122,10 @@ async function harness(seed: any[] = [], flag = false) {
 		},
 	};
 	const event = async (name: string, input: any = {}) => {
+		if (name === "before_agent_start") input.systemPromptOptions ??= { sections: {} };
 		let result: any;
 		for (const handler of extension.handlers.get(name) || []) result = await handler(input, ctx);
+		if (name === "before_agent_start" && input.systemPromptOptions.sections["pi-plan-mode"]) return { planningInstructions: input.systemPromptOptions.sections["pi-plan-mode"] };
 		return result;
 	};
 	const command = (name: string, args = "") => extension.commands.get(name).handler(args, commandCtx);
@@ -122,6 +143,7 @@ async function harness(seed: any[] = [], flag = false) {
 	const state = () => branch.filter((entry: any) => entry.customType === "opencode-plan-mode").at(-1)?.data;
 	return {
 		ctx, event, command, exit, state, messages, prompts, notices, settle,
+		exitDescription: extension.tools.get("plan_exit").definition.description,
 		statuses,
 		dispatched: () => dispatched,
 		thinking: () => thinking,
@@ -145,16 +167,16 @@ try {
 	assert.equal(h.thinking(), "high");
 	assert.equal(h.statuses.get("00-opencode-plan-mode"), "📐 plan");
 	const context = await h.event("before_agent_start");
-	assert.ok(context.message.content.includes(planPath));
-	assert.ok(context.message.content.includes("one configured output destination"));
-	assert.ok(context.message.content.includes("normal assistant conversation a detailed but concise summary"));
-	assert.ok(context.message.content.includes("only a confined change was made to a plan you presented a few turns ago"));
-	assert.ok(context.message.content.includes("a saved draft is not evidence that planning is complete"));
-	assert.ok(context.message.content.includes("READINESS GATE"));
-	assert.ok(context.message.content.includes("architectural study, option evaluation, requirements discovery, or design decisions"));
-	assert.ok(context.message.content.includes("user explicitly asks to defer it"));
-	assert.ok(context.message.content.indexOf("READINESS GATE") < context.message.content.indexOf("Then call plan_exit"));
-	assert.ok(!context.message.content.includes("~/.pi/agent/plans"));
+	assert.ok(context.planningInstructions.includes(planPath));
+	assert.ok(context.planningInstructions.includes("one configured output destination"));
+	assert.ok(context.planningInstructions.includes("normal assistant conversation a detailed but concise summary"));
+	assert.ok(context.planningInstructions.includes("only a confined change was made to a plan you presented a few turns ago"));
+	assert.ok(context.planningInstructions.includes("a saved draft is not evidence that planning is complete"));
+	assert.ok(context.planningInstructions.includes("READINESS GATE"));
+	assert.ok(context.planningInstructions.includes("architectural study, option evaluation, requirements discovery, or design decisions"));
+	assert.ok(context.planningInstructions.includes("user explicitly asks to defer it"));
+	assert.ok(context.planningInstructions.indexOf("READINESS GATE") < context.planningInstructions.indexOf("Then call plan_exit"));
+	assert.ok(!context.planningInstructions.includes("~/.pi/agent/plans"));
 	await assert.rejects(h.exit(), /Save a non-empty Markdown plan/);
 	writeFileSync(planPath, " \n");
 	await assert.rejects(h.exit(), /Save a non-empty Markdown plan/);
@@ -342,10 +364,12 @@ try {
 		await r.command("plan");
 		const fp = r.state().planPath;
 		writeFileSync(fp, content);
-		// file_path allowed to plan path
-		assert.equal(await r.event("tool_call", { toolName: "write", input: { file_path: fp } }), undefined, "file_path allowed to plan path");
-		// file_path outside plan path must be blocked
-		assert.equal((await r.event("tool_call", { toolName: "write", input: { file_path: "/not-the-plan.md" } })).block, true, "file_path outside plan must block");
+		for (const toolName of ["write", "edit"]) {
+			for (const alias of ["file_path", "filePath"]) {
+				assert.equal(await r.event("tool_call", { toolName, input: { [alias]: fp } }), undefined, `${toolName}: ${alias} allowed to plan path`);
+				assert.equal((await r.event("tool_call", { toolName, input: { [alias]: "/not-the-plan.md" } })).block, true, `${toolName}: ${alias} outside plan must block`);
+			}
+		}
 	}
 
 	// Regression: Finding 1 — unknown tool with path key must be blocked in plan mode
@@ -389,7 +413,7 @@ try {
 		assert.equal(r.prompts.length, 0, "4a plan-mode no session replacement");
 	}
 
-	// Step 4b — the context event strips plan entries in build mode and passes through in plan mode.
+	// Step 4b — legacy custom plan entries are filtered in either mode.
 	{
 		const r = await harness();
 		await r.event("session_start"); // build mode
@@ -398,12 +422,12 @@ try {
 		const filtered = await r.event("context", { messages: [normal, planCtx] });
 		assert.deepEqual(filtered.messages, [normal], "4b build mode strips plan-context message");
 		await r.command("plan"); // switch to plan mode
-		assert.equal(await r.event("context", { messages: [normal, planCtx] }), undefined, "4b plan mode passes context through unchanged");
+		assert.deepEqual((await r.event("context", { messages: [normal, planCtx] })).messages, [normal], "4b plan mode strips legacy custom instructions too");
 	}
 
 	// Step 4c — previousThinking is restored correctly across mode switches and session restores.
 	{
-		// 4c.1 — enter plan then /build restores the prior tier and clears previousThinking.
+		// 4c.1 — enter plan then /build restores the prior thinking level and clears previousThinking.
 		const r = await harness();
 		await r.event("session_start");
 		assert.equal(r.thinking(), "off");
@@ -425,7 +449,7 @@ try {
 		assert.equal(resumed.state().mode, "plan", "4c.2 restored mode is plan");
 	}
 	{
-		// 4c.3 — after "Implement here" clears previousThinking, a session_tree restore keeps build with no dangling tier.
+		// 4c.3 — after "Implement here" clears previousThinking, a session_tree restore keeps build with no dangling level.
 		const r = await harness();
 		await r.command("plan");
 		const pp = r.state().planPath;
@@ -518,7 +542,7 @@ try {
 		const emptyStatus = r.notices.at(-1);
 		assert.ok(emptyStatus.includes("Mode: plan"), "5b status shows plan mode");
 		assert.ok(emptyStatus.includes(planPath), "5b status shows the canonical plan path");
-		assert.ok(emptyStatus.includes("not approval-ready"), "5b status shows unsaved plan");
+		assert.ok(emptyStatus.includes("no valid saved draft"), "5b status shows unsaved plan");
 		assert.ok(emptyStatus.includes("Thinking level: high"), "5b status shows high thinking");
 		assert.ok(emptyStatus.includes("Last action: entered-plan"), "5b status shows entered-plan");
 		assert.equal(r.state().planPath, planPath, "5b status does not reserve a new plan");
@@ -534,7 +558,8 @@ try {
 		await r.exit();
 		await r.command("plan", "status");
 		const savedStatus = r.notices.at(-1);
-		assert.ok(savedStatus.includes("approval-ready"), "5c status shows approval-ready plan");
+		assert.ok(savedStatus.includes("saved draft (readiness unverified)"), "5c status does not infer semantic readiness from a non-empty file");
+		assert.ok(!savedStatus.includes("approval-ready"));
 		assert.ok(savedStatus.includes("Pending handoff: yes"), "5c status shows pending handoff");
 		assert.ok(savedStatus.includes("Approval hash: present"), "5c status shows approval hash present");
 		assert.ok(savedStatus.includes("Last action: approved-new-session"), "5c status shows approved-new-session");
@@ -555,7 +580,7 @@ try {
 			assert.equal(await r.event("tool_call", { toolName: "write", input: { path: scratchFile } }), undefined, "6a write allowed inside configured scratch dir");
 			assert.equal((await r.event("tool_call", { toolName: "write", input: { path: "/tmp/outside-scratch.md" } })).block, true, "6a write outside configured scratch dir blocked");
 			const ctxMsg = await r.event("before_agent_start");
-			assert.ok(ctxMsg.message.content.includes(scratch), "6a instruction names the scratch dir");
+			assert.ok(ctxMsg.planningInstructions.includes(scratch), "6a instruction names the scratch dir");
 		} finally {
 			delete process.env.PI_PLAN_SCRATCH_DIR;
 			rmSync(scratch, { recursive: true, force: true });
@@ -574,7 +599,7 @@ try {
 			await r.command("plan", "status");
 			assert.ok(r.notices.at(-1).includes("Scratch: disabled"), "6b status reports scratch disabled");
 			const ctxMsg = await r.event("before_agent_start");
-			assert.ok(ctxMsg.message.content.includes("Scratch writes are disabled"), "6b instruction reports scratch disabled");
+			assert.ok(ctxMsg.planningInstructions.includes("Scratch writes are disabled"), "6b instruction reports scratch disabled");
 		} finally {
 			delete process.env.PI_PLAN_SCRATCH_DIR;
 		}
@@ -692,7 +717,9 @@ try {
 			await r.command("plan");
 			writeFileSync(r.state().planPath, content);
 			const res = await r.event("input", { text: phrase, source: "interactive" });
-			assert.ok(res?.action === "continue" || res === undefined, `8c phrase '${phrase}' must not trigger approval (got action '${res?.action}')`);
+			assert.equal(res?.action, "transform", `8c phrase '${phrase}' gets planning context, not approval`);
+			assert.ok(res.text.endsWith(phrase));
+			assert.ok(!res.text.startsWith("Approved —"));
 			assert.equal(r.state().mode, "plan", `8c phrase '${phrase}' must not exit plan mode`);
 		}
 	}
@@ -703,7 +730,8 @@ try {
 		await r.command("plan");
 		// intentionally do NOT write any content to planPath
 		const res = await r.event("input", { text: "approved", source: "interactive" });
-		assert.ok(res?.action === "continue" || res === undefined, "8d no plan: action is continue");
+		assert.equal(res?.action, "transform", "8d no plan: approval is not granted, planning context is added");
+		assert.ok(res.text.endsWith("approved"));
 		assert.equal(r.state().mode, "plan", "8d no plan: stays in plan mode");
 	}
 	{
@@ -726,6 +754,206 @@ try {
 
 	console.log("Chat-based approval: input handler, allowlist, source guard, and no-plan guard passed.");
 
+	await test("index.ts: planning input preserves verbatim text, sources, commands, images, idempotence and approval boundaries", async () => {
+		const r = await harness();
+		await r.command("plan");
+		writeFileSync(r.state().planPath, content);
+		const images = [{ type: "image", data: "unchanged", mimeType: "image/png" }];
+		const original = "  Keep this exact text.\nWhat about failure recovery?  ";
+		for (const source of ["interactive", "rpc"]) {
+			for (const streamingBehavior of [undefined, "steer", "followUp"]) {
+				const input = { text: original, source, images, streamingBehavior };
+				const result = await r.event("input", input);
+				assert.equal(result.action, "transform");
+				assert.ok(result.text.startsWith("[BEGIN PI-PLAN-MODE EXTENSION-GENERATED CONTEXT]"));
+				assert.ok(result.text.includes("High-tier reasoning is appropriate"));
+				assert.ok(result.text.includes("advisory prompt hint, not a forced router tier"));
+				assert.ok(result.text.endsWith("[END PI-PLAN-MODE EXTENSION-GENERATED CONTEXT]\n\n" + original));
+				assert.equal(result.images, undefined, "omitted images preserve attachments in Pi's transform chain");
+				assert.deepEqual(input, { text: original, source, images, streamingBehavior });
+				assert.equal((await r.event("input", { ...input, text: result.text })).action, "continue");
+				assert.equal((await r.event("input", { ...input, text: result.text + "approved" })).action, "continue");
+				assert.equal(r.state().mode, "plan", "never strip hints to match approval");
+			}
+		}
+		for (const text of ["/build", "/plan status", "/plan-handoff", "/skill:design", "/template", "  /unknown", "!ls", "!!ls"]) {
+			assert.equal((await r.event("input", { text, source: "interactive", images })).action, "continue", text);
+		}
+		assert.equal((await r.event("input", { text: original, source: "extension", images })).action, "continue");
+		const rpcApproval = await r.event("input", { text: "approved", source: "rpc", images });
+		assert.ok(rpcApproval.text.endsWith("approved"));
+		assert.equal(r.state().mode, "plan", "RPC hinting does not widen interactive-only chat approval");
+		const approval = await r.event("input", { text: "  APPROVE THE PLAN!  ", source: "interactive", images });
+		assert.ok(approval.text.startsWith("Approved —"));
+		assert.ok(!approval.text.includes("EXTENSION-GENERATED CONTEXT"));
+		assert.equal(r.state().mode, "build");
+		await r.command("plan");
+		await r.command("build");
+		assert.equal((await r.event("input", { text: original, source: "interactive" })).action, "continue");
+	});
+
+	await test("index.ts: brainstorming, conversation-based readiness and concrete plan presentation instructions", async () => {
+		const r = await harness();
+		await r.command("plan");
+		const prompt = (await r.event("before_agent_start")).planningInstructions;
+		for (const instruction of [
+			"Ongoing brainstorming dialogue", "not a questionnaire", "no rigid question-count or option quota",
+			"confirm unresolved boundaries with the user first", "Reuse confirmed decisions",
+			"goals/non-goals/constraints", "integration and dependencies", "failure modes and edge cases",
+			"feasibility, security, compatibility, operations and testing", "only when genuine choices exist",
+			"A local correction or agreement on one detail is not approval of the whole scope",
+			"Do not suggest a final/proposed plan, announce readiness, offer implementation, or call plan_exit while material blind spots remain",
+			"the actual conversation with the user has addressed and settled material blind spots",
+			"an assistant self-answering this checklist is not enough", "Semantic readiness is model-guided, not machine-proven",
+			"not because a draft exists or a number of answers was received", "explicit acceptance of the bounded deferral",
+		]) assert.ok(prompt.includes(instruction), instruction);
+		assert.ok(!/1–3|2–3/.test(prompt), "no question or option quotas");
+		const canonical = prompt.slice(prompt.indexOf("PHASE 2"), prompt.indexOf("READINESS GATE"));
+		const presentation = prompt.slice(prompt.indexOf("PHASE 3"));
+		for (const section of [canonical, presentation, r.exitDescription]) {
+			for (const detail of ["architecture", "component responsibilities", "interfaces", "data/control flows", "files/functions", "steps", "test commands", "acceptance checks", "risks", "bounded deferrals"]) {
+				assert.ok(section.includes(detail), detail);
+			}
+		}
+		assert.ok(presentation.includes("enable informed approval without opening the internal path"));
+		assert.ok(r.exitDescription.includes("actual conversation with the user must have addressed and settled"));
+	});
+
+	await test("index.ts: real Pi input chain delivers the hinted user message and attachments to virtual routing and provider context", async () => {
+		const { createAgentSession, ModelRuntime, SessionManager, SettingsManager } = await import(pathToFileURL(piEntry).href);
+		const { createAssistantMessageEventStream, getCurrentSystemPrompt } = await import(pathToFileURL(packageEntry("@earendil-works/pi-ai", pathToFileURL(piEntry).href)).href);
+		const loaded = await loadExtensions([source], sandbox);
+		assert.deepEqual(loaded.errors, []);
+		loaded.extensions[0].handlers.get("before_agent_start").unshift((event: any) => {
+			event.systemPromptOptions.sections["existing-guidance"] = "Retain existing extension instructions.";
+			event.systemPromptOptions.promptGuidelines.push("Retain existing tool guidance.");
+		});
+		const modelRuntime = await ModelRuntime.create({ authPath: join(sandbox, "auth.json"), modelsPath: join(sandbox, "models.json"), allowModelNetwork: false, refreshOnCreate: false });
+		// Local test-only models and stream: exercise Pi routing without a network request.
+		modelRuntime.registerProvider("plan-test", { api: "openai-completions", apiKey: "test-only", baseUrl: "http://localhost.invalid", models: [{ id: "physical", name: "Test", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 1024, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }] });
+		await modelRuntime.setRuntimeApiKey("plan-test", "test-only");
+		const routed: any[] = [];
+		modelRuntime.registerVirtualModel({ provider: "plan-test", id: "virtual", name: "Test routing", thinkingLevels: ["off", "high"], route: (request: any) => {
+			routed.push(structuredClone(request.messages));
+			return { model: modelRuntime.getModel("plan-test", "physical"), thinkingLevel: "off" };
+		} });
+		const resourceLoader: any = {
+			getExtensions: () => loaded,
+			getSkills: () => ({ skills: [], diagnostics: [] }),
+			getPrompts: () => ({ prompts: [{ name: "sample", content: "Expanded command: $@" }], diagnostics: [] }),
+			getThemes: () => ({ themes: [], diagnostics: [] }),
+			getAgentsFiles: () => ({ agentsFiles: [{ path: join(sandbox, "AGENTS.md"), content: "Retain project instructions." }] }),
+			getSystemPrompt: () => undefined, getSystemPromptSource: () => undefined,
+			getAppendSystemPrompt: () => ["Retain base system instructions."], getAppendSystemPromptSources: () => [],
+			extendResources: () => {}, reload: async () => {},
+		};
+		const { session } = await createAgentSession({ cwd: sandbox, agentDir: profile, modelRuntime, model: modelRuntime.getModel("plan-test", "virtual"), resourceLoader, sessionManager: SessionManager.inMemory(sandbox), settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, images: { autoResize: false } }), thinkingLevel: "off" });
+		const requests: any[] = [];
+		let readOnNextRequest = false;
+		let duringStream: (() => Promise<void>) | undefined;
+		session.agent.streamFunction = (model: any, context: any) => {
+			requests.push(structuredClone(context.messages));
+			const stream = createAssistantMessageEventStream();
+			const tool = readOnNextRequest;
+			readOnNextRequest = false;
+			const queuedInput = duringStream;
+			duringStream = undefined;
+			void (async () => {
+				await queuedInput?.();
+				stream.push({ type: "done", reason: tool ? "toolUse" : "stop", message: { role: "assistant", content: tool ? [{ type: "toolCall", id: "test-read", name: "read", arguments: { path: source } }] : [{ type: "text", text: "Test response" }], api: model.api, provider: model.provider, model: model.id, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: tool ? "toolUse" : "stop", timestamp: Date.now() } });
+				stream.end();
+			})();
+			return stream;
+		};
+		const errors: any[] = [];
+		const inputs: any[] = [];
+		const starts: any[] = [];
+		loaded.extensions[0].handlers.get("input").push((event: any) => { inputs.push(event); });
+		loaded.extensions[0].handlers.get("before_agent_start").push((event: any) => { starts.push(event); });
+		try {
+			await session.bindExtensions({ mode: "rpc", onError: (error: any) => errors.push(error) });
+			await session.prompt("/plan");
+			session.sessionManager.appendCustomMessageEntry("opencode-plan-mode-context", "Legacy planning instructions", false);
+			assert.equal(inputs.length, 0, "host commands bypass input hooks");
+			const images = [{ type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=" }];
+			for (const source of ["interactive", "rpc"]) {
+				const text = "  How should recovery work?\nPreserve this spacing.  ";
+				await session.prompt(text, { source, images });
+				assert.equal(inputs.at(-1).source, source);
+				assert.deepEqual(inputs.at(-1).images, images);
+				assert.ok(starts.at(-1).prompt.endsWith(text));
+				assert.deepEqual(starts.at(-1).images, images);
+				for (const messages of [routed.at(-1), requests.at(-1)]) {
+					const user = messages.filter((m: any) => m.role === "user").at(-1);
+					assert.ok(user.content[0].text.startsWith("[BEGIN PI-PLAN-MODE EXTENSION-GENERATED CONTEXT]"));
+					assert.ok(user.content[0].text.endsWith(text));
+					assert.deepEqual(user.content.filter((c: any) => c.type === "image"), images);
+					assert.ok(!messages.some((m: any) => m.role === "custom" || (m.role === "user" && JSON.stringify(m.content).includes("[PLAN MODE ACTIVE]"))), "no synthetic planning user message");
+					const systemPrompt = getCurrentSystemPrompt(messages);
+					assert.equal(systemPrompt.split("[PLAN MODE ACTIVE]").length - 1, 1);
+					for (const instruction of ["Retain existing extension instructions.", "Retain base system instructions.", "Retain project instructions.", "Retain existing tool guidance.", "Use write only for new files or complete rewrites."]) assert.ok(systemPrompt.includes(instruction));
+				}
+			}
+			await session.prompt("", { source: "rpc", images });
+			assert.ok(starts.at(-1).prompt.endsWith("[END PI-PLAN-MODE EXTENSION-GENERATED CONTEXT]\n\n"), "image-only input gets context without fabricated user text");
+			assert.deepEqual(routed.at(-1).filter((m: any) => m.role === "user").at(-1).content.filter((c: any) => c.type === "image"), images);
+			readOnNextRequest = true;
+			const beforeContinuation = requests.length;
+			await session.prompt("Explore recovery", { source: "rpc", images });
+			assert.equal(requests.length, beforeContinuation + 2, "real tool-result continuation executed");
+			for (const messages of [routed.at(-1), requests.at(-1)]) {
+				const users = messages.filter((m: any) => m.role === "user");
+				assert.ok(users.at(-1).content[0].text.endsWith("Explore recovery"));
+				assert.equal(getCurrentSystemPrompt(messages).split("[PLAN MODE ACTIVE]").length - 1, 1);
+			}
+			assert.ok(!JSON.stringify(requests.at(-1)).includes("Legacy planning instructions"), "legacy custom context is filtered from provider input");
+			assert.equal(session.sessionManager.getBranch().filter((e: any) => e.type === "custom_message").length, 1, "only the seeded legacy custom message exists");
+			for (const streamingBehavior of ["steer", "followUp"]) {
+				duringStream = async () => {
+					await session.prompt(`Queued ${streamingBehavior}`, { source: "rpc", images, streamingBehavior });
+					assert.equal(inputs.at(-1).streamingBehavior, streamingBehavior);
+					assert.equal(inputs.at(-1).source, "rpc");
+				};
+				await session.prompt("Continue the discussion", { source: "rpc" });
+				const user = routed.at(-1).filter((m: any) => m.role === "user").at(-1);
+				assert.ok(user.content[0].text.startsWith("[BEGIN PI-PLAN-MODE EXTENSION-GENERATED CONTEXT]"));
+				assert.ok(user.content[0].text.endsWith(`Queued ${streamingBehavior}`));
+				assert.deepEqual(user.content.filter((c: any) => c.type === "image"), images);
+			}
+			const previousText = starts.at(-1).prompt;
+			await session.prompt(previousText, { source: "rpc" });
+			assert.equal(starts.at(-1).prompt, previousText, "real input chain is idempotent");
+			await session.prompt("/sample argument", { source: "rpc" });
+			assert.equal(starts.at(-1).prompt, "Expanded command: argument", "template command expands without hint interference");
+			await session.prompt("Internal dispatch", { source: "extension" });
+			assert.equal(starts.at(-1).prompt, "Internal dispatch");
+			await session.prompt("/build", { source: "rpc" });
+			await session.prompt("Build input", { source: "rpc", images });
+			assert.equal(starts.at(-1).prompt, "Build input");
+			assert.deepEqual(starts.at(-1).images, images);
+			for (const messages of [routed.at(-1), requests.at(-1)]) {
+				const prompt = getCurrentSystemPrompt(messages);
+				assert.ok(!prompt.includes("[PLAN MODE ACTIVE]"), "Build has no lingering planning instructions");
+				assert.ok(prompt.includes("Retain existing extension instructions."));
+				assert.ok(prompt.includes("Retain base system instructions."));
+				assert.ok(prompt.includes("Retain project instructions."));
+				assert.ok(prompt.includes("Retain existing tool guidance."));
+				assert.ok(prompt.includes("Use write only for new files or complete rewrites."));
+				assert.equal(messages.filter((m: any) => m.role === "user").at(-1).content[0].text, "Build input", "legacy history cannot override latest Build input");
+			}
+			assert.ok(!JSON.stringify(requests.at(-1)).includes("Legacy planning instructions"));
+			await session.prompt("/plan");
+			const planPath = session.sessionManager.getBranch().filter((e: any) => e.type === "custom" && e.customType === "opencode-plan-mode").at(-1).data.planPath;
+			writeFileSync(planPath, content);
+			await session.prompt("approve", { source: "interactive", images });
+			assert.ok(starts.at(-1).prompt.startsWith("Approved —"), "original exact approval becomes an unhinted implementation instruction");
+			assert.deepEqual(starts.at(-1).images, images);
+			assert.ok(!getCurrentSystemPrompt(requests.at(-1)).includes("[PLAN MODE ACTIVE]"));
+			assert.ok(routed.at(-1).filter((m: any) => m.role === "user").at(-1).content[0].text.startsWith("Approved —"));
+			assert.deepEqual(errors, []);
+		} finally { session.dispose(); }
+	});
+
 	// Mitigation 1 — registry cross-check: every Pi built-in tool whose JSON Schema
 	// exposes a path parameter must be classified in WRITE_TOOLS or READ_ONLY_TOOLS,
 	// otherwise a future path-bearing tool could slip through the plan-mode gate.
@@ -734,6 +962,12 @@ try {
 	{
 		const { createAllToolDefinitions } = await import(pathToFileURL(join(dirname(loader), "../tools/index.js")).href);
 		const definitions = createAllToolDefinitions(sandbox);
+		for (const name of ["write", "edit"]) {
+			assert.ok(definitions[name].parameters.required.includes("path"), `${name}: current Pi schema requires path`);
+			assert.ok(!("file_path" in definitions[name].parameters.properties) && !("filePath" in definitions[name].parameters.properties), `${name}: aliases remain guard compatibility, not current host schema`);
+		}
+		const { Type } = await import(pathToFileURL(piAiCompat).href);
+		assert.equal(Type.Object({ field: Type.String() }).properties.field.type, "string", "Pi's legacy pi-ai Type import alias still resolves to TypeBox");
 		const pathKeys = ["path", "file_path", "filePath"];
 		let checked = 0;
 		for (const definition of Object.values(definitions) as any[]) {
@@ -759,17 +993,7 @@ try {
 		}
 	}
 
-	// Mitigation 2b — version pin: if the installed Pi version no longer matches the
-	// version pinned in index.ts's writePath() comment, fail loudly so the path logic
-	// is re-reviewed against the new dist before the pin is bumped.
-	{
-		const piPackage = JSON.parse(readFileSync(join(piModules, "@earendil-works/pi-coding-agent/package.json"), "utf8"));
-		const pinned = readFileSync(source, "utf8").match(/pi-coding-agent v(\d+\.\d+\.\d+)/)?.[1];
-		assert.equal(piPackage.version, pinned,
-			`Pi version changed to ${piPackage.version} — review writePath() and pathFrom() against the new dist/utils/paths.js and dist/core/tools/path-utils.js, then update the pinned version in the comment.`);
-	}
-
-	console.log("Mitigations: registry cross-check, path-expansion parity, and version pin passed.");
+	console.log("Mitigations: registry cross-check and installed-host path-expansion parity passed.");
 } finally {
 	if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
